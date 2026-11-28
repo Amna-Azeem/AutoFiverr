@@ -140,10 +140,15 @@ export const CRMS = {
   },
 };
 
-export function buildCrmCsv(leads = [], crmId = "generic") {
+export function buildCrmCsv(leads = [], crmId = "generic", { withRun = false } = {}) {
   const crm = CRMS[crmId] || CRMS.generic;
-  const headers = crm.columns.map(([header]) => header);
-  const rows = leads.map((lead) => crm.columns.map(([, get]) => get(lead)));
+  // The combined (all runs) generic CSV gets Run columns. CRM import files stay exactly as the CRM expects.
+  const columns =
+    withRun && crmId === "generic"
+      ? [...crm.columns, ["Run", (l) => l.runNumber], ["Run date", (l) => (l.runDate ? new Date(l.runDate).toISOString().slice(0, 10) : "")]]
+      : crm.columns;
+  const headers = columns.map(([header]) => header);
+  const rows = leads.map((lead) => columns.map(([, get]) => get(lead)));
   return "\uFEFF" + [headers, ...rows].map((r) => r.map(cell).join(",")).join("\r\n") + "\r\n";
 }
 

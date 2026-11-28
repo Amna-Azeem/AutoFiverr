@@ -28,10 +28,8 @@ export default function DeliverablesDashboard({
 
     try {
       downloadBlob(
-        await api.downloadCrmExportDocx(
-          project._id
-        ),
-        `${project.title}-report.docx`
+        await api.downloadCrmExportDocx(project._id, project._runNumber),
+        `${project.title}${project._runNumber ? `-run-${project._runNumber}` : ""}-report.docx`
       );
     } catch (err) {
       setError(err.message);
@@ -519,7 +517,50 @@ function LeadCard({
                 </>
               ) : (
                 <span className="text-amber-700">
-                  No public email found. Use the website's contact form.
+                  {lead.contactFormUrl ? (
+                    <>
+                      No public email found. Use the{" "}
+                      <a
+                        href={lead.contactFormUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-medium underline"
+                      >
+                        website's contact form
+                      </a>
+                      .
+                    </>
+                  ) : lead.contactPhone || lead.linkedinUrl ? (
+                    "No public email or contact form found. Reach them by phone or LinkedIn."
+                  ) : (
+                    "No public contact route found."
+                  )}
+                  {lead.contactPhone && (
+                    <>
+                      {" "}
+                      Phone:{" "}
+                      <a
+                        href={`tel:${String(lead.contactPhone).replace(/[^\d+]/g, "")}`}
+                        className="font-medium text-blue-600 hover:underline"
+                      >
+                        {lead.contactPhone}
+                      </a>
+                      .
+                    </>
+                  )}
+                  {lead.linkedinUrl && (
+                    <>
+                      {" "}
+                      <a
+                        href={lead.linkedinUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-medium text-blue-600 hover:underline"
+                      >
+                        LinkedIn
+                      </a>
+                    </>
+                  )}
                 </span>
               )}
             </p>

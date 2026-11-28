@@ -80,6 +80,16 @@ const ProjectSchema = new mongoose.Schema(
     clientServiceSummary: { type: String },
     maxLeads: { type: Number, default: 10 },
 
+    // Structured choices from the form (signals, size, city/state/country). Optional.
+    spec: { type: mongoose.Schema.Types.Mixed, default: null },
+
+    // Run history: runCount is the number of the CURRENT run. Older runs are saved in the ProjectRun collection.
+    runCount: { type: Number, default: 1 },
+    // Websites/names of companies delivered in earlier runs: a rerun skips them.
+    excludeHosts: [{ type: String }],
+    // A live run refreshes this every ~20 seconds. Recovery only marks a run interrupted when it stops.
+    heartbeatAt: { type: Date, default: null },
+
     uploadedFiles: [
       {
         originalName: String,

@@ -12,7 +12,9 @@ import { CHANNEL_LABEL } from './webEvidenceAgent.js';
 
 const AGENT_NAME = 'ContentRelevanceFilter';
 const LIVE_LABEL = 'Content Relevance Filter';
-const MAX_NEED_ITEMS = 3;
+const MAX_SITE_ITEMS = 3;   // website findings kept (deterministic, strongest)
+const MAX_WEB_ITEMS = 4;    // web sources kept (news, jobs, posts, reviews)
+const MAX_TOTAL_ITEMS = 6;
 
 function log(level, message, meta = {}) {
   const line = JSON.stringify({ ts: new Date().toISOString(), agent: AGENT_NAME, level, message, ...meta });
@@ -41,11 +43,22 @@ export async function runContentRelevanceFilter(input) {
 
   // Website findings first (strongest, deterministic), then web sources; web items with an LLM-drawn problem go first.
   const RANK = { strong: 0, moderate: 1, weak: 2 };
-  const goodWeb = webItems.filter((i) => i.strength !== 'weak');
-  const webSorted = [...(goodWeb.length ? goodWeb : webItems)].sort(
+  const solidWeb = webItems.filter((i) => i.strength !== 'weak');
+
+  // Evidence made only of generic material (directory pages, LinkedIn "About" text, bare listings) is not
+  // a reason to contact a company. Previously one such item was enough to qualify a lead.
+  if (!siteNeeds.length && !solidWeb.length) {
+    return {
+      status: 'discarded',
+      output: null,
+      reason: 'Only generic sources were found (directory, listing or LinkedIn About text): not enough specific evidence about this company.',
+    };
+  }
+
+  const webSorted = [...(solidWeb.length >= 2 ? solidWeb : webItems)].sort(
     (a, b) => (RANK[a.strength] ?? 1) - (RANK[b.strength] ?? 1) || Number(Boolean(b.problem)) - Number(Boolean(a.problem)),
   );
-  const picked = [...siteNeeds.slice(0, 2), ...webSorted.slice(0, 2)].slice(0, MAX_NEED_ITEMS + 1);
+  const picked = [...siteNeeds.slice(0, MAX_SITE_ITEMS), ...webSorted.slice(0, MAX_WEB_ITEMS)].slice(0, MAX_TOTAL_ITEMS);
 
   const relevantEvidence = picked.map((item) =>
     item.sourceType === 'need_check'
@@ -73,6 +86,8 @@ export async function runContentRelevanceFilter(input) {
           problem: item.problem || '',
           fullSnippet: item.fullSnippet,
           pageAge: item.pageAge,
+          geoLabel: item.geoLabel || '',
+          geoVerdict: item.geoVerdict || 'neutral',
         },
   );
 

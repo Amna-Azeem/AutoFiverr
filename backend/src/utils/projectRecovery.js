@@ -1,40 +1,85 @@
 /**
  * Keeps project status honest.
  *
- * A run lives inside the Node process. If that process stops (nodemon restart, crash, Ctrl+C) the run
- * dies, but MongoDB still says "running". This module fixes that in three ways:
+ * A run lives inside one Node process. If that process stops (crash, restart, deploy) the run dies, but MongoDB
+ * still says "running". This module fixes that WITHOUT marking healthy runs as dead:
  *
- *   1. recoverInterruptedProjects()  at startup: no run can be active in a fresh process, so every
- *      project still marked "running" was interrupted. Mark it failed with a clear reason.
- *   2. installShutdownHandlers()     on SIGINT / SIGTERM / nodemon's SIGUSR2: mark the runs this
- *      process was executing as interrupted before it exits.
- *   3. startStaleWatchdog()          every minute: a "running" project that no active run owns (and is
- *      older than a minute) is marked failed. Covers crashes that skip the handlers above.
+ *   HEARTBEAT   While a run is alive, its process writes `heartbeatAt` every 20 seconds.
+ *   1. recoverInterruptedProjects()  at startup: marks "running" projects whose heartbeat has stopped.
+ *   2. installShutdownHandlers()     on SIGINT / SIGTERM / nodemon's SIGUSR2: marks the runs THIS process owns
+ *                                    as interrupted immediately, before it exits.
+ *   3. startStaleWatchdog()          every minute: marks "running" projects that nobody owns AND whose heartbeat
+ *                                    has stopped.
+ *
+ * WHY THE HEARTBEAT: the old version marked every "running" project that THIS process did not own. When two
+ * server processes share one database (a local server plus the deployed one, or the old and new instance during
+ * a deploy), each one killed the other's healthy runs with "no active worker was found". Now a run is only
+ * called interrupted when its own heartbeat has stopped, whichever process is looking.
  *
  * Interrupted projects get status "failed" plus report.failure { interrupted: true, reason, agent },
- * a "System" error line in agentLogs, and keep every agent step already saved, so the project page
- * can show where it stopped.
+ * a "System" error line in agentLogs, and keep every agent step already saved.
  */
 
+import os from "node:os";
 import Project from "../models/Project.js";
 
 const activeRuns = new Set();
+const heartbeats = new Map();
 
+const INSTANCE_ID = `${process.env.RENDER_INSTANCE_ID || os.hostname()}-${process.pid}`;
+const HEARTBEAT_INTERVAL_MS = 20 * 1000;
+// A run that has not written a heartbeat for this long is dead (4 missed beats).
+const STALE_AFTER_MS = 90 * 1000;
 const WATCHDOG_INTERVAL_MS = 60 * 1000;
-const WATCHDOG_MIN_AGE_MS = 60 * 1000;
+
+async function beat(projectId) {
+  try {
+    await Project.updateOne(
+      { _id: projectId, status: { $in: ["queued", "running"] } },
+      { $set: { heartbeatAt: new Date() } },
+    );
+  } catch {
+    // A database hiccup must never stop a run; the next beat will try again.
+  }
+}
 
 export function registerRun(projectId) {
-  activeRuns.add(String(projectId));
+  const id = String(projectId);
+  activeRuns.add(id);
+  if (heartbeats.has(id)) clearInterval(heartbeats.get(id));
+  beat(id);
+  const timer = setInterval(() => beat(id), HEARTBEAT_INTERVAL_MS);
+  timer.unref?.();
+  heartbeats.set(id, timer);
 }
 
 export function unregisterRun(projectId) {
-  activeRuns.delete(String(projectId));
+  const id = String(projectId);
+  activeRuns.delete(id);
+  clearInterval(heartbeats.get(id));
+  heartbeats.delete(id);
 }
 
-async function markInterrupted(filter, reason) {
-  const projects = await Project.find({ ...filter, status: "running" })
-    .select("_id report currentAgent")
-    .lean();
+/** True when a run for this project is executing in THIS process. */
+export function isRunActive(projectId) {
+  return activeRuns.has(String(projectId));
+}
+
+/** Projects whose heartbeat stopped. Without a heartbeat (older projects) the last update time decides. */
+function staleCondition() {
+  const cutoff = new Date(Date.now() - STALE_AFTER_MS);
+  return {
+    $or: [
+      { heartbeatAt: { $lt: cutoff } },
+      { heartbeatAt: null, updatedAt: { $lt: cutoff } },
+    ],
+  };
+}
+
+async function markInterrupted(condition, reason) {
+  const filter = { $and: [condition, { status: "running" }] };
+  const projects = await Project.find(filter).select("_id report currentAgent").lean();
+  let marked = 0;
 
   for (const project of projects) {
     const now = new Date();
@@ -54,8 +99,9 @@ async function markInterrupted(filter, reason) {
       timestamp: now.toISOString(),
     };
 
-    await Project.updateOne(
-      { _id: project._id, status: "running" },
+    // The condition is checked again inside the update, so a run that just came back to life is left alone.
+    const res = await Project.updateOne(
+      { $and: [{ _id: project._id }, condition, { status: "running" }] },
       {
         status: "failed",
         currentAgent: null,
@@ -69,20 +115,24 @@ async function markInterrupted(filter, reason) {
       },
     );
 
-    console.warn(`[recovery] project ${project._id} marked as interrupted: ${reason}`);
+    if (res.modifiedCount) {
+      marked += 1;
+      console.warn(`[recovery] (${INSTANCE_ID}) project ${project._id} marked as interrupted: ${reason}`);
+    }
   }
 
-  return projects.length;
+  return marked;
 }
 
 /** Call once after the database connects, before the server starts accepting requests. */
 export async function recoverInterruptedProjects() {
   try {
-    const count = await markInterrupted({}, "the server restarted while this project was running.");
+    const count = await markInterrupted(
+      staleCondition(),
+      "the server stopped while this project was running (no sign of life from the run).",
+    );
 
-    if (count) {
-      console.warn(`[recovery] ${count} interrupted project(s) were marked as failed.`);
-    }
+    if (count) console.warn(`[recovery] ${count} interrupted project(s) were marked as failed.`);
 
     return count;
   } catch (error) {
@@ -134,10 +184,9 @@ export function startStaleWatchdog() {
     try {
       await markInterrupted(
         {
-          _id: { $nin: [...activeRuns] },
-          createdAt: { $lt: new Date(Date.now() - WATCHDOG_MIN_AGE_MS) },
+          $and: [{ _id: { $nin: [...activeRuns] } }, staleCondition()],
         },
-        "no active worker was found for this project (the run stopped unexpectedly).",
+        "the run stopped sending signs of life, so it was probably interrupted (server restart or crash).",
       );
     } catch (error) {
       console.error("[recovery] watchdog check failed:", error?.message || error);

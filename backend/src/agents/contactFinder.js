@@ -29,7 +29,7 @@ function baseDomain(host) {
   return String(host || "").toLowerCase().replace(/^www\./, "");
 }
 
-function scoreEmail(email, host) {
+function scoreEmail(email, host, { relaxed = false } = {}) {
   const parts = email.toLowerCase().split("@");
   if (parts.length !== 2) return -10;
   const [local, domain] = parts;
@@ -39,6 +39,9 @@ function scoreEmail(email, host) {
   // Domain must belong to the target host (or host belongs to domain, e.g. subdomains)
   const isHostMatch = domain === host || domain.endsWith(`.${host}`) || host.endsWith(`.${domain}`);
   if (!isHostMatch) return -10;
+
+  // Deeper search only: a general support/sales inbox is better than no email at all, but ranks last.
+  if (relaxed && /^(support|help|sales|enquiries|inquiries)([._-].*)?$/.test(local)) return 10;
 
   if (JUNK_PREFIXES.some((bad) => local === bad || local.startsWith(`${bad}-`) || local.startsWith(`${bad}.`))) {
     return -5;
@@ -141,6 +144,90 @@ function findLinkedin(html) {
   return m ? m[0] : null;
 }
 
+
+/* ------------------------------------------------------------------ deeper search (only when no email was found) */
+
+/** The site itself or one of its subdomains (info.company.com is company.com's contact page host). */
+function sameSite(hostname, host) {
+  const h = baseDomain(hostname);
+  return h === host || h.endsWith(`.${host}`);
+}
+
+/**
+ * A real contact form: it has a message box, or an email box with contact words around it.
+ * Newsletter, account sign-up, login and search forms are NOT contact forms (a "free account" sign-up was
+ * once reported as a company's contact form).
+ */
+function hasContactForm(html) {
+  const forms = String(html || '').match(/<form\b[\s\S]*?<\/form>/gi) || [];
+  for (const f of forms.slice(0, 20)) {
+    if (/type=["']search["']|role=["']search["']/i.test(f)) continue;
+    if (/<textarea\b/i.test(f)) return true;
+    const hasEmail = /type=["']email["']|name=["'][^"']*e-?mail[^"']*["']/i.test(f);
+    const signupish = /newsletter|subscribe|sign[\s-]?up|signup|register|log[\s-]?in|sign[\s-]?in|free account|create (?:an? )?account|password|one-time sign-in|email me about/i.test(f);
+    if (hasEmail && !signupish && /contact|message|inquir|enquir|get in touch|demo|question|support|request/i.test(f)) return true;
+  }
+  return false;
+}
+
+const CONTACT_LINK_RE = /contact|get[-\s]?in[-\s]?touch|reach[-\s]?us|talk[-\s]?to|support|help|about|team|company|legal|privacy|terms|imprint|impressum|careers|press/i;
+const SKIP_LINK_RE = /\.(png|jpe?g|gif|svg|webp|pdf|zip|css|js|ico|mp4)(\?|$)/i;
+const MAX_DEEP_PAGES = 6;
+
+const pageKey = (u) => {
+  try { const x = new URL(u); return `${x.origin}${x.pathname.replace(/\/$/, '')}`; } catch { return String(u); }
+};
+
+/** Links on the pages already read that look like contact / about / legal pages, contact pages first. */
+function contactLinks(pages, origin, host, already) {
+  const found = new Map();
+  for (const { html } of pages) {
+    if (!html) continue;
+    const re = /<a\s[^>]*?href=["']([^"'#]+)["'][^>]*>([\s\S]{0,200}?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(html))) {
+      const href = m[1].trim();
+      const label = m[2].replace(/<[^>]+>/g, ' ');
+      if (!CONTACT_LINK_RE.test(href) && !CONTACT_LINK_RE.test(label)) continue;
+      if (SKIP_LINK_RE.test(href) || /^(mailto:|tel:|javascript:)/i.test(href)) continue;
+      let url;
+      try { url = new URL(href, `${origin}/`); } catch { continue; }
+      if (!sameSite(url.hostname, host)) continue;
+      const key = pageKey(url.toString());
+      if (already.has(key) || found.has(key)) continue;
+      found.set(key, url.toString());
+    }
+  }
+  const urls = [...found.values()];
+  const rank = (u) => (/contact|get[-_]?in[-_]?touch|reach[-_]?us/i.test(u) ? 0 : /support|help|team|about/i.test(u) ? 1 : 2);
+  return urls.sort((a, b) => rank(a) - rank(b)).slice(0, MAX_DEEP_PAGES);
+}
+
+/** Reads the extra pages and adds any emails to emailMap. Also looks for a contact form and a phone number. */
+async function deepSearch(pages, origin, host, result, emailMap) {
+  const already = new Set(pages.map((p) => pageKey(p.url)));
+  const links = contactLinks(pages, origin, host, already);
+  if (!links.length) return 0;
+
+  const extra = await Promise.all(links.map((u) => fetchPage(u)));
+  for (const { url, html } of extra) {
+    if (!html) continue;
+    if (!result.contactFormUrl && hasContactForm(html)) result.contactFormUrl = url;
+    // A contact page that loads is a contact route, even when its form is built by a script (HubSpot and similar).
+    if (!result.contactFormUrl && /\/(?:contact|get[-_]?in[-_]?touch|reach[-_]?us|talk[-_]?to)/i.test(url)) result.contactFormUrl = url;
+    if (!result.phone) result.phone = findPhone(html);
+    if (!result.linkedinUrl) result.linkedinUrl = findLinkedin(html);
+    for (const raw of cleanHtml(html).match(EMAIL_RE) || []) {
+      const email = sanitizeEmail(raw);
+      if (!email || email.length < 5 || !email.includes("@")) continue;
+      if (/\.(png|jpg|jpeg|gif|svg|webp|css|js|woff|woff2|ttf|eot|ico|map|avif)$/i.test(email)) continue;
+      const score = scoreEmail(email, host, { relaxed: true });
+      if (score > 0) emailMap.set(email, Math.max(emailMap.get(email) || 0, score));
+    }
+  }
+  return extra.filter((p) => p.html).length;
+}
+
 /**
  * Finds every way to reach a company. Works with NO website (then it only passes through what discovery,
  * Google Places and web search already found). Never throws.
@@ -175,7 +262,7 @@ export async function findContactEmails(website, known = {}) {
     if (!html) continue;
 
     // Contact form: a page with a real <form> that has a message box or an email field.
-    if (!result.contactFormUrl && /<form[\s\S]{0,6000}?(<textarea|type=["']email["'])/i.test(html) && !/type=["']search["']/i.test(html.slice(0, 800))) {
+    if (!result.contactFormUrl && hasContactForm(html)) {
       result.contactFormUrl = url;
     }
     if (!result.phone) result.phone = findPhone(html);
@@ -206,9 +293,17 @@ export async function findContactEmails(website, known = {}) {
     if (contactPage) result.contactFormUrl = contactPage.url;
   }
 
-  const ranked = [...emailMap.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([email]) => email);
+  const rankEmails = () => [...emailMap.entries()].sort((a, b) => b[1] - a[1]).map(([email]) => email);
+  let ranked = rankEmails();
+
+  // Only when the quick pass found NO email: follow the contact / about / legal links on the site.
+  let deepPages = 0;
+  if (!ranked[0]) {
+    try {
+      deepPages = await deepSearch(pages, origin, host, result, emailMap);
+      ranked = rankEmails();
+    } catch { /* the quick result stands */ }
+  }
 
   if (ranked[0]) {
     emitAgentLog('Contact Finder', 'success', `Found primary contact email for ${host}: ${ranked[0]}`, {
@@ -221,7 +316,16 @@ export async function findContactEmails(website, known = {}) {
     });
   }
 
-  return { ...result, primary: ranked[0] || null, others: ranked.slice(1, 4) };
+  // How the lead can be reached, for a clear label when there is no email.
+  const contactRoute = ranked[0]
+    ? 'email'
+    : result.contactFormUrl
+      ? 'contact_form_only'
+      : result.linkedinUrl || result.phone
+        ? 'phone_or_linkedin_only'
+        : 'none';
+
+  return { ...result, primary: ranked[0] || null, others: ranked.slice(1, 4), contactRoute, deepSearchPages: deepPages };
 }
 
 export const __internals = {

@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { placesEnabled, nextPlacesTask, placesSearch, normalizePlace, placeSummary } from './placesSource.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { emitAgentLog } from '../utils/liveLog.js';
+import { notifyFailure, explainError } from './serviceErrors.js';
 import { callGeminiJson, llmAvailable, llmBlockedForSeconds } from './Llmclient.js';
 import { buildFallbackSpec, inferExplicitWindowDays } from './targetProfilerAgent.js';
 
@@ -864,7 +865,11 @@ Write 4 new, clearly different web-search queries (2-8 words each) to find compa
 
 export async function braveSearch(query, ctx, { country, freshness, offset } = {}) {
   const apiKey = process.env.BRAVE_API_KEY;
-  if (!apiKey) throw new Error('BRAVE_API_KEY is not configured');
+  if (!apiKey) {
+    const err = new Error('BRAVE_API_KEY is not configured');
+    notifyFailure('Brave Search', err, { impact: 'No companies or web evidence can be found.' });
+    throw err;
+  }
   if (ctx.run >= ctx.limit) throw new Error('Agent 2 Brave search limit reached');
   ctx.run += 1; // counted once, before retries
 
@@ -907,7 +912,9 @@ export async function braveSearch(query, ctx, { country, freshness, offset } = {
       clearTimeout(timer);
     }
   }
-  throw lastError || new Error('Brave Search failed');
+  const finalError = lastError || new Error('Brave Search failed');
+  notifyFailure('Brave Search', finalError, { impact: 'Some companies or web evidence may be missing from this run.' });
+  throw finalError;
 }
 
 /* ------------------------------------------------------------------ extraction (LLM reads) */
@@ -1324,7 +1331,7 @@ export function evaluateSignals(c, plan, siteText, tokens) {
 
 /* ------------------------------------------------------------------ evaluation */
 
-const LATE_STAGE_RE = /\bseries\s+[c-h]\b|\bunicorn\b|\bfortune\s*(?:500|1000)\b|\braised\s+(?:over\s+|more than\s+)?\$\s?\d{3,}(?:\.\d+)?\s*(?:m|million)\b|\$\s?\d+(?:\.\d+)?\s*(?:b|billion)\b/i;
+const LATE_STAGE_RE = /\bseries\s+[c-h]\b|\bunicorn\b|\bfortune\s*(?:500|1000)\b|\braised\s+(?:over\s+|more than\s+)?\$\s?\d{3,}(?:\.\d+)?\s*(?:m|million)\b|\$\s?\d+(?:\.\d+)?\s*(?:b|billion)\b|\$\s?\d{3,}(?:\.\d+)?\s*(?:m|million)\s+(?:growth|series|funding|round|investment|equity)/i;
 
 function sizeCheck(text, plan = {}) {
   const smb = isSmbTarget(plan);
@@ -1333,7 +1340,7 @@ function sizeCheck(text, plan = {}) {
   let m;
   while ((m = re.exec(text)) !== null) if (Number(m[1].replace(/,/g, '')) > limit) return `employees_over_${limit}`;
   if (smb && LATE_STAGE_RE.test(text)) return 'late_stage_or_large_company';
-  if (/\b(?:NASDAQ|NYSE)\s*:\s*[A-Z]{1,5}\b/.test(text)) return 'publicly_traded';
+  if (/\b(?:NASDAQ|Nasdaq|NYSE)\s*:\s*[A-Z]{1,5}\b/.test(text) || /\bpublicly[\s-]traded\b/i.test(text)) return 'publicly_traded';
   return null;
 }
 
@@ -1423,6 +1430,18 @@ log('info', `Evaluating candidate domain: ${[...c.hostHints.keys()][0] || name}`
     const bad = plan.mustNot.find((t) => new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRe(t)}(?:$|[^\\p{L}\\p{N}])`, 'u').test(`${name.toLowerCase()} ${head}`));
     if (bad) return reject('Industry Exclusion Filter', 'wrong_industry', `look_alike_term:${bad}`);
 
+    // The website must belong to THIS company in THIS place: not a person's own site, not a same-name company
+    // in another country (wynter.ai is a developer's personal site in Canada, not an Austin company).
+    {
+      const { siteProblem } = await import('./websiteFinder.js');
+      const problem = siteProblem({
+        text: `${page.title || ''} ${(page.h1s || []).join(' ')} ${page.text || ''}`,
+        host: page.host || '',
+        location: plan.geo?.label || '',
+      });
+      if (problem) return reject('Website Identity Gate', problem.reason, problem.detail);
+    }
+
     const size = sizeCheck(`${page.text || ''} ${evText}`, plan);
     if (size) return reject('Company Size Gate', 'wrong_size', size);
 
@@ -1435,6 +1454,10 @@ log('info', `Evaluating candidate domain: ${[...c.hostHints.keys()][0] || name}`
   } else {
     const bad = plan.mustNot.find((t) => new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRe(t)}(?:$|[^\\p{L}\\p{N}])`, 'u').test(name.toLowerCase()));
     if (bad) return reject('Industry Exclusion Filter', 'wrong_industry', `look_alike_term:${bad}`);
+    // No website: the size check still runs on what the search results say (stock listing, funding, headcount).
+    // Before, a company without a website skipped it, so large companies like BigCommerce got through.
+    const size = sizeCheck(evText, plan);
+    if (size) return reject('Company Size Gate', 'wrong_size', size);
   }
 
   // Stage 6: Geography Verification
@@ -1777,7 +1800,7 @@ async function discoverCandidates(profile, options = {}) {
   }
 
   if (stopReason === 'budget_exhausted' && state.totalSearches >= MAX_TOTAL_SEARCHES) stopReason = 'total_search_cap';
-  if (ctx.run === 0 && searchErrors.length) throw new Error(`Candidate Discovery could not perform a Brave search: ${searchErrors[0].error}`);
+  if (ctx.run === 0 && searchErrors.length) throw new Error(`Candidate Discovery could not search the web. ${explainError(new Error(searchErrors[0].error), 'Brave Search').message} (${searchErrors[0].error})`);
 
   const accepted = [...outcomes.values()].filter((o) => o.res.ok).map((o) => o.res)
     .filter((r) => ALLOW_UNVERIFIED || r.tier === 'verified')
@@ -1853,3 +1876,5 @@ export const __internals = {
 };
 
 export default runCandidateDiscovery;
+
+export { sizeCheck, isSmbTarget };

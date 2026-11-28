@@ -19,8 +19,10 @@
 
 import { emitAgentLog } from '../utils/liveLog.js';
 import { sanitizeNeedTests } from './needCheckEngine.js';
-import { callGeminiJson, llmAvailable } from './Llmclient.js';
-import { needTestsFromSignals, needTestsFromCustom, isKnownSignal, MAX_SIGNALS } from './signalCatalog.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { notifyFailure } from './serviceErrors.js';
+import { callGeminiJson, llmAvailable, llmBlockedForSeconds } from './Llmclient.js';
+import { needTestsFromSignals, needTestsFromCustom, isKnownSignal, MAX_SIGNALS, SERVICE_PRESETS } from './signalCatalog.js';
 
 const AGENT_NAME = 'TargetProfiler';
 const LIVE_LABEL = 'Target Profiler';
@@ -745,28 +747,118 @@ function fixNeedCheckKind(test) {
   };
 }
 
+const SPEC_ATTEMPTS = 3;
+const MAX_QUOTA_WAIT_S = 45;
+
+/**
+ * The spec call used to fail once (429, 503, timeout, quota block) and the pipeline silently dropped to the
+ * built-in rules. Those rules know no buying signs for most services, so the run died with
+ * "no buying signs defined", and the next run (model healthy again) worked. Now the call is retried,
+ * waits out a short quota block, and switches to the fallback model before giving up.
+ */
+async function callSpecWithRetry(prompt) {
+  let lastError = null;
+  for (let attempt = 0; attempt < SPEC_ATTEMPTS; attempt += 1) {
+    if (!llmAvailable()) {
+      const wait = llmBlockedForSeconds();
+      if (wait > 0 && wait <= MAX_QUOTA_WAIT_S) {
+        log('warn', `Gemini is rate limited: waiting ${wait}s before retrying the targeting spec`);
+        await sleep(wait * 1000 + 500);
+      } else {
+        break; // key missing, or a long (daily) quota block: waiting will not help
+      }
+    }
+    try {
+      return await callGeminiJson({
+        prompt,
+        schema: SPEC_SCHEMA,
+        timeoutMs: 45000,
+        retries: 2,
+        maxOutputTokens: 6000,
+        ...(attempt > 0 && process.env.GEMINI_FALLBACK_MODEL ? { model: process.env.GEMINI_FALLBACK_MODEL } : {}),
+      });
+    } catch (error) {
+      lastError = error;
+      log('warn', `Targeting spec attempt ${attempt + 1}/${SPEC_ATTEMPTS} failed`, { error: error?.message || String(error) });
+      if (attempt < SPEC_ATTEMPTS - 1) await sleep(1500 * (attempt + 1));
+    }
+  }
+  throw lastError || new Error('Gemini is not available');
+}
+
 /** Never returns null. */
 async function generateTargetingSpec(profile) {
   const explicitDays = inferExplicitWindowDays(profile);
 
-  if (!llmAvailable()) {
+  if (!llmAvailable() && llmBlockedForSeconds() === 0) {
     log('warn', 'GEMINI_API_KEY missing: using deterministic targeting spec');
+    notifyFailure('Gemini', new Error('GEMINI_API_KEY is not configured'), { impact: 'The search plan is built from built-in rules, so company results may be weaker.' });
     return buildFallbackSpec(profile, explicitDays);
   }
 
   try {
-    const parsed = await callGeminiJson({
-      prompt: buildSpecPrompt(profile, explicitDays),
-      schema: SPEC_SCHEMA,
-      timeoutMs: 45000,
-      retries: 2,
-      maxOutputTokens: 6000,
-    });
+    const parsed = await callSpecWithRetry(buildSpecPrompt(profile, explicitDays));
     return normalizeSpec(parsed, profile, explicitDays);
   } catch (error) {
-    log('warn', 'Targeting spec LLM call failed: using deterministic fallback', { error: error?.message || String(error) });
+    log('warn', 'Targeting spec LLM call failed after retries: using deterministic fallback', { error: error?.message || String(error) });
+    notifyFailure('Gemini', error, { impact: 'The search plan is built from built-in rules instead, so company results may be weaker. Run again when Gemini is back.' });
     return buildFallbackSpec(profile, explicitDays);
   }
+}
+
+/* --------------------------------------------------- automatic buying signs */
+
+// Which kind of seller is this? Keyword -> preset of signalCatalog. Data only, no LLM, so it never fails.
+const SERVICE_KEYWORDS = [
+  { preset: 'people_ops', re: /\b(recruit\w*|staffing|payroll|human resources|hr services|talent)\b/i },
+  { preset: 'finance_legal', re: /\b(accounting|accountant|bookkeep\w*|tax|legal|compliance|audit\w*)\b/i },
+  { preset: 'commerce', re: /\b(e-?commerce|payment\w*|logistics|shipping|delivery|fulfil\w*|inventory)\b/i },
+  { preset: 'local_services', re: /\b(cleaning|facilit\w*|maintenance|pest control|landscap\w*|security guard)\b/i },
+  { preset: 'web_marketing', re: /\b(web\s?sites?|web design|seo|branding|digital marketing|social media|content marketing|copywriting|wordpress|shopify)\b/i },
+];
+
+// Signs that make sense for almost any local business / company when the service cannot be mapped to a preset.
+const DEFAULT_SIGNALS = {
+  local_business: ['no_online_booking', 'no_contact_form', 'no_testimonials', 'no_live_chat', 'multiple_locations', 'hiring_now'],
+  company: ['hiring_now', 'expansion_announced', 'multiple_locations', 'serves_businesses', 'no_live_chat', 'no_contact_form'],
+};
+
+/** Deterministic buying signs for a service when the user picked none and the model gave none. */
+export function autoSelectSignals(profile) {
+  const text = `${profile.clientServiceSummary} ${profile.goal}`;
+  const entityType = profile.targetingSpec?.entityType || guessEntityType(profile);
+  const hit = SERVICE_KEYWORDS.find((k) => k.re.test(text));
+  const preset = hit ? SERVICE_PRESETS.find((p) => p.id === hit.preset) : null;
+  const ids = [...(preset?.signals || []), ...(DEFAULT_SIGNALS[entityType] || DEFAULT_SIGNALS.company)]
+    .filter((id, i, all) => isKnownSignal(id) && all.indexOf(id) === i)
+    .slice(0, 6);
+  return { ids, preset: preset?.id || null, tests: needTestsFromSignals(ids) };
+}
+
+/* ---------------------------------------------------------------- geography */
+
+const GLOBAL_RE = /\b(global|worldwide|anywhere|any country)\b/i;
+
+/**
+ * One location string for the whole pipeline, e.g. "Karachi, Sindh, Pakistan".
+ * The form sends the place either as geographicFocus or inside the structured spec (city/state/country).
+ * Only geographicFocus was read, so whenever it arrived empty or country-less the search went worldwide
+ * (or matched a same-named city in another country) and wrong companies came back.
+ */
+export function deriveGeographicFocus(input, spec) {
+  const direct = cleanText(
+    typeof input?.geographicFocus === 'string' ? input.geographicFocus
+      : typeof input?.location === 'string' ? input.location
+        : typeof input?.geography === 'string' ? input.geography : '',
+  );
+  const g = spec?.geography || {};
+  const parts = [cleanText(g.city), cleanText(g.state), cleanText(g.country)].filter(Boolean);
+  if (!direct) return parts.join(', ');
+  if (GLOBAL_RE.test(direct)) return direct;
+  // "Hyderabad" typed alone while the form also has country "Pakistan": add the country (same city name exists in India).
+  const country = cleanText(g.country);
+  if (country && !direct.toLowerCase().includes(country.toLowerCase())) return `${direct}, ${country}`;
+  return direct;
 }
 
 /* ------------------------------------------------------------------ entry */
@@ -800,18 +892,29 @@ export async function runTargetProfiler(input) {
     throw new ProfilerValidationError(errors);
   }
 
+  const formSpec = parseFormSpec(input.spec);
+  const geographicFocus = deriveGeographicFocus(input, formSpec);
+  if (!geographicFocus && process.env.ALLOW_GLOBAL_SEARCH !== 'true') {
+    // Location is mandatory in the form. If it still arrives empty, searching the whole world would return
+    // companies from the wrong country, so stop here and say why.
+    const msg = ['location is missing: the submission has no country/city (geographicFocus or spec.geography)'];
+    log('error', 'Validation failed', { errors: msg });
+    throw new ProfilerValidationError(msg);
+  }
+  if (formSpec) formSpec.geography = { ...formSpec.geography, label: geographicFocus };
+
   const profile = {
     goal,
     industry,
     targetAudience,
-    geographicFocus: cleanText(input.geographicFocus),
+    geographicFocus,
     researchFocus: cleanText(input.researchFocus),
     clientServiceSummary,
     maxLeads,
     targetCompanies: normalizeTargetCompanies(input.targetCompanies),
   };
 
-  profile.spec = parseFormSpec(input.spec);
+  profile.spec = formSpec;
   profile.targetingSpec = await generateTargetingSpec(profile);
 
   // The user's own choice of signs (picked + their own phrases) wins over anything the model or the fallback picked.
@@ -840,9 +943,18 @@ export async function runTargetProfiler(input) {
       profile.targetingSpec.needTests = sanitizeNeedTests(GENERAL_WEB_PRESENCE_TESTS, MAX_SIGNALS, { trusted: true });
       profile.targetingSpec.needTestsSource = 'web_service_default';
     } else {
-      const msg = ['No buying signs are defined for this service. Pick at least one sign, or add your own words to look for. Without a sign the system cannot tell which companies need what you sell.'];
-      log('error', 'Validation failed', { errors: msg });
-      throw new ProfilerValidationError(msg);
+      // Never fail just because the model was unavailable or returned nothing: pick signs from what is sold.
+      const auto = autoSelectSignals(profile);
+      if (!auto.tests.length) {
+        const msg = ['No buying signs could be chosen for this service. Pick at least one sign, or add your own words to look for.'];
+        log('error', 'Validation failed', { errors: msg });
+        throw new ProfilerValidationError(msg);
+      }
+      profile.targetingSpec.needTests = auto.tests;
+      profile.targetingSpec.needTestsSource = 'auto_selected';
+      log('warn', 'No buying signs were chosen or returned by the model: signs picked automatically from the service', {
+        preset: auto.preset, signs: auto.ids,
+      });
     }
   }
 
@@ -861,5 +973,5 @@ export async function runTargetProfiler(input) {
   return profile;
 }
 
-export const __internals = { isWebService, parseFormSpec, normalizeSpec, buildFallbackSpec, cleanQueries, cleanTerms, inferExplicitWindowDays, guessEntityType, fallbackNeedTests };
+export const __internals = { autoSelectSignals, deriveGeographicFocus, isWebService, parseFormSpec, normalizeSpec, buildFallbackSpec, cleanQueries, cleanTerms, inferExplicitWindowDays, guessEntityType, fallbackNeedTests };
 export default runTargetProfiler;

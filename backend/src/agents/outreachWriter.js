@@ -231,6 +231,7 @@ const WEB_OPENERS = {
   news: (n, q) => `I came across a mention of ${n} online: "${q}"`,
   linkedin: (n, q) => `I was reading ${possessive(n)} LinkedIn page, which says "${q}"`,
   reviews: (n, q) => `I read some customer feedback about ${n}: "${q}"`,
+  article: (n, q) => `I came across an article that mentions ${n}: "${q}"`,
   jobs: (n, q) => `I saw that ${n} has been hiring: "${q}"`,
   social: (n, q) => `I came across ${possessive(n)} social page: "${q}"`,
   listing: (n, q) => `I found ${possessive(n)} business listing: "${q}"`,
@@ -282,7 +283,7 @@ function webFactsForPrompt(profile, verifiedEvidence, website) {
     .slice(0, 3)
     .map((e, idx) => {
       if (isWeb(e)) {
-        const label = { news: 'a news or web mention', linkedin: 'their LinkedIn page', reviews: 'customer reviews', jobs: 'a job posting', social: 'their social media page', listing: 'a business listing', directory: 'a company directory profile', rating: 'their Google rating', linkedin_post: 'a LinkedIn post' }[e.channel] || 'a web page';
+        const label = { news: 'a news or web mention', linkedin: 'their LinkedIn page', reviews: 'customer reviews', article: 'a third-party article', jobs: 'a job posting', social: 'their social media page', listing: 'a business listing', directory: 'a company directory profile', rating: 'their Google rating', linkedin_post: 'a LinkedIn post' }[e.channel] || 'a web page';
         return `[${idx + 1}] Source: ${label} (${clean(e.sourceTitle)}). Text: "${clean(e.excerpt)}"${e.problem ? `\n    Possible issue this points to: ${clean(e.problem)}` : ''}`;
       }
       return `[${idx + 1}] Source: their own website${website ? ` (${hostOf(website)})` : ''}. Finding: ${describeObservation(e) || clean(e.excerpt)}`;

@@ -6,6 +6,10 @@ import {
   getProject,
   deleteProject,
   rerunProject,
+  listProjectRuns,
+  getProjectRun,
+  getAllRunsLeads,
+  getAllRunsDocx,
   streamProjectLogs,
   createProjectStreamToken,
   getCrmExportCsv,
@@ -26,11 +30,20 @@ router.post(
   createProject
 );
 
-router.post("/:id/rerun", requireAuth, rerunProject);
+// No body = run again with the same input. Form fields (multipart) = change the requirements first.
+router.post("/:id/rerun", requireAuth, uploadPdf.single("file"), rerunProject);
 
 router.get("/:id", requireAuth, getProject);
 
 router.delete("/:id", requireAuth, deleteProject);
+
+router.get("/:id/runs", requireAuth, listProjectRuns);
+
+router.get("/:id/runs/:run", requireAuth, getProjectRun);
+
+router.get("/:id/all-leads", requireAuth, getAllRunsLeads);
+
+router.get("/:id/export-all.docx", requireAuth, getAllRunsDocx);
 
 router.get("/:id/stream-token", requireAuth, createProjectStreamToken);
 

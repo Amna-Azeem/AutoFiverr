@@ -15,6 +15,8 @@ import * as cheerio from 'cheerio';
 import { emitAgentLog } from '../utils/liveLog.js';
 import { runNeedChecks } from './needCheckEngine.js';
 import { gatherWebEvidence } from './webEvidenceAgent.js';
+import { findOfficialWebsite } from './websiteFinder.js';
+import { sizeCheck } from './candidateDiscoveryAgent.js';
 
 const AGENT_NAME = 'CompanyScraper';
 const LIVE_LABEL = 'Company Scraper';
@@ -52,13 +54,48 @@ async function fetchPage(url) {
   }
 }
 
+/** What the size check needs to know about the target (small companies, startups ...), taken from the profile. */
+function sizePlan(profile) {
+  return {
+    sizes: [],
+    targetText: `${profile?.targetAudience || ''} ${profile?.industry || ''} ${profile?.goal || ''}`,
+    targetDefinition: profile?.targetingSpec?.targetDefinition || '',
+    targetType: profile?.targetingSpec?.targetCompanyType || '',
+  };
+}
+
 export async function runCompanyScraper(input) {
   const startedAt = Date.now();
   const company = input?.company ?? input;
   const profile = input?.profile;
 
-  const { companyName, website } = company ?? {};
+  const { companyName } = company ?? {};
+  let website = company?.website;
   log('info', 'Agent started: collecting evidence from the website and the wider web', { company: companyName, website: website || 'none' });
+
+  // No website from discovery (the company was found on an article or review page): look for its official site.
+  // With a site we can run the website checks, find a contact form / phone / email, and gather more evidence.
+  if (!website && companyName) {
+    try {
+      const found = await findOfficialWebsite({
+        company,
+        location: profile?.geographicFocus || profile?.spec?.geography?.label || '',
+      });
+      if (found?.website) {
+        website = found.website;
+        company.website = website;
+        log('success', 'Official website found', { company: companyName, website, via: found.via });
+        const early = sizeCheck(found.identityText || '', sizePlan(profile));
+        if (early) {
+          return { status: 'discarded', output: null, reason: `Company looks too large for this target (${early}).` };
+        }
+      } else {
+        log('info', 'No official website could be confirmed; continuing with web sources only', { company: companyName });
+      }
+    } catch (error) {
+      log('warn', 'Website search failed; continuing without a website', { company: companyName, error: error?.message || String(error) });
+    }
+  }
 
   const needTests = profile?.targetingSpec?.needTests ?? [];
   const evidence = [];
@@ -116,6 +153,16 @@ export async function runCompanyScraper(input) {
   }
 
   evidence.push(...web.items);
+
+  // Search results often show what the website does not: stock listing, big funding rounds, huge headcount.
+  const sizeText = evidence
+    .filter((e) => e.sourceType === 'website' || e.sourceType === 'web_source')
+    .map((e) => e.fullSnippet || e.content)
+    .join(' ');
+  const tooBig = sizeCheck(sizeText, sizePlan(profile));
+  if (tooBig) {
+    return { status: 'discarded', output: null, reason: `Company looks too large for this target (${tooBig}).` };
+  }
 
   const usable = evidence.filter((e) => e.sourceType === 'need_check' || e.sourceType === 'web_source');
   if (!usable.length) {

@@ -14,6 +14,8 @@
  *      PLACES_MAX_REQUESTS (default 12 per run)
  */
 
+import { notifyFailure } from './serviceErrors.js';
+
 const ENDPOINT = 'https://places.googleapis.com/v1/places:searchText';
 const FIELD_MASK = [
   'places.id', 'places.displayName', 'places.formattedAddress', 'places.websiteUri',
@@ -68,6 +70,7 @@ export async function placesSearch({ query, pageToken }, { fetchImpl = fetch, ti
     const body = (await res.text()).slice(0, 200);
     const err = new Error(`Places ${res.status}: ${body}`);
     err.fatal = res.status === 400 || res.status === 401 || res.status === 403; // bad key / API not enabled / billing
+    notifyFailure('Google Places', err, { impact: 'Companies are found through web search only.' });
     throw err;
   }
   const data = await res.json();

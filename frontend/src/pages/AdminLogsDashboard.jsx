@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import JSZip from "jszip";
 import { api } from "../api/client.js";
+import { CRMS, buildCrmCsv } from "./crmExports.js";
 
 const RUNNING_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -11,6 +12,7 @@ export default function AdminLogsDashboard() {
   const [error, setError] = useState("");
   const [agencyFilter, setAgencyFilter] = useState("");
   const [rerunningId, setRerunningId] = useState(null);
+  const [downloadingId, setDownloadingId] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -173,7 +175,9 @@ export default function AdminLogsDashboard() {
     }
 
     const confirmed = window.confirm(
-      `Run "${project.title}" again from the beginning?`
+      project.status === "completed"
+        ? `Run "${project.title}" again with the same requirements?\n\nYour current results are kept as a past run, and the new run looks for different companies.`
+        : `Run "${project.title}" again?`
     );
 
     if (!confirmed) return;
@@ -209,51 +213,51 @@ export default function AdminLogsDashboard() {
     }
   }
 
+  // One ZIP with 6 files, results of ALL runs combined: 5 CRM CSV files + 1 Word report.
   async function handleDownload(project) {
-    const zip = new JSZip();
+    const id = project._id || project.id;
 
-    const content = `
-Project: ${project.title}
+    try {
+      setDownloadingId(id);
 
-Agency:
-${getAgency(project)}
+      const [{ leads }, docx] = await Promise.all([
+        api.getAllLeads(id),
+        api.downloadAllRunsDocx(id),
+      ]);
 
-Status:
-${displayStatus(project)}
+      if (!leads?.length) {
+        alert("This project has no leads in any run yet.");
+        return;
+      }
 
-Goal:
-${project.goal || "Not provided"}
+      const base =
+        (project.title || "project")
+          .replace(/[^a-z0-9]+/gi, "-")
+          .toLowerCase()
+          .slice(0, 60) || "project";
 
-Companies:
-${(project.targetCompanies || []).join(", ")}
+      const zip = new JSZip();
 
-Leads:
-${project.leadCount ?? project.leads?.length ?? project.stats?.leadsFound ?? 0}
-`;
+      // Generic, HubSpot, Salesforce, Zoho, Pipedrive
+      for (const crmId of Object.keys(CRMS)) {
+        zip.file(`${base}-all-runs-${crmId}.csv`, buildCrmCsv(leads, crmId, { withRun: true }));
+      }
+      zip.file(`${base}-all-runs-report.docx`, docx);
 
-    zip.file("report.txt", content);
-
-    const blob = await zip.generateAsync({
-      type: "blob",
-    });
-
-    const url =
-      URL.createObjectURL(blob);
-
-    const link =
-      document.createElement("a");
-
-    link.href = url;
-
-    link.download = `${(
-      project.title || "project"
-    )
-      .replace(/\s+/g, "-")
-      .toLowerCase()}.zip`;
-
-    link.click();
-
-    URL.revokeObjectURL(url);
+      const blob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${base}-all-runs.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(`Download failed: ${err.message}`);
+    } finally {
+      setDownloadingId(null);
+    }
   }
 
   async function handleDelete(project) {
@@ -405,9 +409,14 @@ ${project.leadCount ?? project.leads?.length ?? project.stats?.leadsFound ?? 0}
                * is now eligible for rerun.
                */
               const canRerun =
+                rawStatus === "completed" ||
                 rawStatus === "failed" ||
                 rawStatus === "interrupted" ||
                 isTimedOut(project);
+
+              const hasResults =
+                rawStatus === "completed" ||
+                (project.runCount || 1) > 1;
 
               const isRerunning =
                 rerunningId === id;
@@ -473,17 +482,27 @@ ${project.leadCount ?? project.leads?.length ?? project.stats?.leadsFound ?? 0}
                         </button>
                       )}
 
-                      {rawStatus ===
-                        "completed" && (
+                      {canRerun && (
+                        <Link
+                          to={`/projects/${id}/edit`}
+                          className="rounded-full border border-slate-200 px-5 py-2.5 text-sm font-medium transition hover:border-blue-600 hover:text-blue-600"
+                        >
+                          Edit requirements
+                        </Link>
+                      )}
+
+                      {hasResults && (
                         <button
                           onClick={() =>
                             handleDownload(
                               project
                             )
                           }
-                          className="rounded-full bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700"
+                          disabled={downloadingId === id}
+                          title="ZIP with the Word report and 5 CRM CSV files, all runs combined"
+                          className="rounded-full bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
                         >
-                          Download
+                          {downloadingId === id ? "Preparing..." : "Download"}
                         </button>
                       )}
 
@@ -503,7 +522,7 @@ ${project.leadCount ?? project.leads?.length ?? project.stats?.leadsFound ?? 0}
 
                   {/* Project information */}
 
-                  <div className="mt-4 grid gap-3 md:grid-cols-3">
+                  <div className="mt-4 grid gap-3 md:grid-cols-4">
                     <InfoCard
                       title="Companies"
                       value={
@@ -524,6 +543,11 @@ ${project.leadCount ?? project.leads?.length ?? project.stats?.leadsFound ?? 0}
                     />
 
                                         <InfoCard
+                      title="Runs"
+                      value={project.runCount || 1}
+                    />
+
+                    <InfoCard
                       title="Leads"
                       value={
                         project.leadCount ??

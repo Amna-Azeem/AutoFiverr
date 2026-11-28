@@ -14,7 +14,8 @@ import Signup from "./pages/signup.jsx";
 import LandingPage from "./pages/LandingPage.jsx";
 import AgenciesDirectory from "./pages/AgenciesDirectory.jsx";
 import AgencyWorkspace from "./pages/AgencyWorkspace.jsx";
-import DeliverablesDashboard from "./pages/DeliverablesDashboard.jsx";
+import ProjectRunsView from "./pages/ProjectRunsView.jsx";
+import EditProject from "./pages/EditProject.jsx";
 import AdminLogsDashboard from "./pages/AdminLogsDashboard.jsx";
 import LiveDemo from "./pages/LiveDemo.jsx";
 import AnalyticsPage from "./pages/AnalyticsPage.jsx";
@@ -154,12 +155,17 @@ const hideSidebar =
               />
               <Route path="/live-demo" element={<LiveDemo />} />
               <Route path="/projects" element={<AdminLogsDashboard />} />
-                           <Route
+              <Route path="/projects/:id/edit" element={<EditProject />} />
+              <Route
                 path="/projects/:id"
                 element={
                   <CompletedProjectView>
-                    {({ project }) => (
-                      <DeliverablesDashboard project={project} />
+                    {({ project, setProject, pastOnly }) => (
+                      <ProjectRunsView
+                        project={project}
+                        setProject={setProject}
+                        pastOnly={pastOnly}
+                      />
                     )}
                   </CompletedProjectView>
                 }

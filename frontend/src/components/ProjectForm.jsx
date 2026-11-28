@@ -9,8 +9,13 @@ const REQUIRED = {
   clientServiceSummary: "Describe what you offer, in a sentence or two.",
 };
 
-export default function ProjectForm({ onSubmit, submitting }) {
-  const [form, setForm] = useState({
+// The form fills title / goal / audience for the user when they are left empty. When an old project is edited,
+// those auto-written values are shown as empty again, so changing the industry or place updates them too.
+const autoTitle = (industry, where) => `${industry} - ${where}`.slice(0, 80);
+const autoGoal = (industry, where) => `Find ${industry} companies in ${where}.`;
+
+function startingValues(initial) {
+  const base = {
     title: "",
     goal: "",
     clientCompanyName: "",
@@ -21,9 +26,42 @@ export default function ProjectForm({ onSubmit, submitting }) {
     targetCompanies: "",
     clientServiceSummary: "",
     maxLeads: "3",
-  });
+  };
+  if (!initial) return base;
+
+  const v = { ...base };
+  for (const key of Object.keys(base)) {
+    const value = initial[key];
+    if (Array.isArray(value)) v[key] = value.join(", ");
+    else if (value !== undefined && value !== null) v[key] = String(value);
+  }
+  if (v.title === autoTitle(v.industry, v.geographicFocus)) v.title = "";
+  if (v.goal === autoGoal(v.industry, v.geographicFocus)) v.goal = "";
+  if (v.targetAudience === v.industry) v.targetAudience = "";
+  return v;
+}
+
+/**
+ * Props:
+ *  - initialValues: fill the form with an existing project (edit mode)
+ *  - submitLabel / submittingLabel: button texts
+ *  - showSkipPrevious: shows "skip companies from earlier runs" (edit mode)
+ */
+export default function ProjectForm({
+  onSubmit,
+  submitting,
+  initialValues,
+  submitLabel = "Find my leads",
+  submittingLabel = "Dispatching agents...",
+  showSkipPrevious = false,
+}) {
+  const [form, setForm] = useState(() => startingValues(initialValues));
   const [file, setFile] = useState(null);
   const [errors, setErrors] = useState({});
+  const [skipPrevious, setSkipPrevious] = useState(true);
+
+  const hasOptional = Boolean(form.targetAudience || form.goal || form.targetCompanies);
+  const existingFile = initialValues?.uploadedFiles?.[0]?.originalName;
 
   function update(field, value) {
     setForm((prev) => ({ ...prev, [field]: value }));
@@ -62,49 +100,45 @@ export default function ProjectForm({ onSubmit, submitting }) {
     // Blank optional fields are filled in so the backend always gets what it needs.
     const payload = {
       ...clean,
-      title: clean.title || `${industry} - ${where}`.slice(0, 80),
-      goal: clean.goal || `Find ${industry} companies in ${where}.`,
+      title: clean.title || autoTitle(industry, where),
+      goal: clean.goal || autoGoal(industry, where),
       targetAudience: clean.targetAudience || industry,
       maxLeads: String(Number(clean.maxLeads)),
     };
 
     const data = new FormData();
     Object.entries(payload).forEach(([k, v]) => data.append(k, v));
+    if (showSkipPrevious) data.append("skipPrevious", String(skipPrevious));
     if (file) data.append("file", file);
     onSubmit(data);
   }
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6" noValidate>
-       <Field
-  label={
-    <>
-      Project name{" "}
-      <span className="text-sm italic text-slate-400">(Optional)</span>
-    </>
-  }
-  hint="We name it for you if you leave this empty."
->
-              <input
-                value={form.title}
-                onChange={(e) => update("title", e.target.value)}
-                placeholder="Karachi dental clinics"
-                className="input"
-              />
-            </Field>
       <Field
-  label="Your company name"
-  hint="Used to sign your outreach emails."
-  error={errors.clientCompanyName}
->
-  <input
-    value={form.clientCompanyName}
-    onChange={(e) => update("clientCompanyName", e.target.value)}
-    placeholder="ABC Web Studio"
-    className="input"
-    aria-invalid={Boolean(errors.clientCompanyName)}
-  />
-</Field>
+        label={
+          <>
+            Project name <span className="text-sm italic text-slate-400">(Optional)</span>
+          </>
+        }
+        hint="We name it for you if you leave this empty."
+      >
+        <input
+          value={form.title}
+          onChange={(e) => update("title", e.target.value)}
+          placeholder="Karachi dental clinics"
+          className="input"
+        />
+      </Field>
+      <Field label="Your company name" hint="Used to sign your outreach emails." error={errors.clientCompanyName}>
+        <input
+          value={form.clientCompanyName}
+          onChange={(e) => update("clientCompanyName", e.target.value)}
+          placeholder="ABC Web Studio"
+          className="input"
+          aria-invalid={Boolean(errors.clientCompanyName)}
+        />
+      </Field>
       <Field
         label="What do you offer them?"
         hint="Describe your product or service the way you would pitch it."
@@ -131,7 +165,11 @@ export default function ProjectForm({ onSubmit, submitting }) {
           />
         </Field>
 
-        <Field label="Where?" hint="Add a city for much better local results (for example Karachi, Pakistan). A country alone works but finds fewer." error={errors.geographicFocus}>
+        <Field
+          label="Where?"
+          hint="Add a city for much better local results (for example Karachi, Pakistan). A country alone works but finds fewer."
+          error={errors.geographicFocus}
+        >
           <input
             value={form.geographicFocus}
             onChange={(e) => update("geographicFocus", e.target.value)}
@@ -168,14 +206,9 @@ export default function ProjectForm({ onSubmit, submitting }) {
         />
       </Field>
 
-      <details className="rounded-xl border border-slate-200 p-4">
+      <details className="rounded-xl border border-slate-200 p-4" open={hasOptional || undefined}>
         <summary className="cursor-pointer text-sm text-slate-800"> For better results, add more details (optional)</summary>
         <div className="mt-4 space-y-6">
-          <div className="grid gap-6 md:grid-cols-2">
-            
-           
-          </div>
-
           <Field label="Who are your ideal customers?" hint="If you want to be more specific than the industry.">
             <input
               value={form.targetAudience}
@@ -204,7 +237,14 @@ export default function ProjectForm({ onSubmit, submitting }) {
             />
           </Field>
 
-          <Field label="Background document" hint="A PDF about your company. Used only as extra context.">
+          <Field
+            label="Background document"
+            hint={
+              existingFile
+                ? `Current file: ${existingFile}. Choose a new PDF only if you want to replace it.`
+                : "A PDF about your company. Used only as extra context."
+            }
+          >
             <input
               type="file"
               accept="application/pdf"
@@ -214,6 +254,24 @@ export default function ProjectForm({ onSubmit, submitting }) {
           </Field>
         </div>
       </details>
+
+      {showSkipPrevious && (
+        <label className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
+          <input
+            type="checkbox"
+            checked={skipPrevious}
+            onChange={(e) => setSkipPrevious(e.target.checked)}
+            className="mt-1 h-4 w-4"
+          />
+          <span>
+            <span className="font-medium text-slate-900">Skip companies found in earlier runs</span>
+            <span className="block text-xs text-slate-500">
+              The new run will look for different companies. Turn this off if you changed the place or industry and want
+              to see the same companies again.
+            </span>
+          </span>
+        </label>
+      )}
 
       {Object.values(errors).some(Boolean) && (
         <div role="alert" className="rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-800">
@@ -226,7 +284,7 @@ export default function ProjectForm({ onSubmit, submitting }) {
         disabled={submitting}
         className="w-full rounded-full bg-blue-600 px-4 py-3 font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
       >
-        {submitting ? "Dispatching agents..." : "Find my leads"}
+        {submitting ? submittingLabel : submitLabel}
       </button>
     </form>
   );

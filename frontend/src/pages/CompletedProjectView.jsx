@@ -222,6 +222,11 @@ async function handleRerun() {
       <QueuedProjectView
         project={project}
         refreshError={pageError}
+        earlierRuns={
+          (project.runCount || 1) > 1
+            ? () => children({ project, setProject: applyProject, pastOnly: true })
+            : null
+        }
       />
     );
   }
@@ -262,7 +267,7 @@ async function handleRerun() {
   // This is intentionally the ONLY place where the actual
   // Deliverables Dashboard is rendered.
   // ------------------------------------------------------------
-  return children({ project });
+  return children({ project, setProject: applyProject });
 }
 
 /* ============================================================
@@ -574,6 +579,7 @@ function FailedProjectView({
   onRerun,
   rerunning,
   refreshError,
+  earlierRuns,
 }) {
   const agentRuns = getAgentRuns(project);
   const logs = getProjectLogs(project);
@@ -702,6 +708,12 @@ function FailedProjectView({
                 </>
               )}
             </button>
+            <Link
+              to={`/projects/${project._id}/edit`}
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-gray-300 bg-white px-5 py-2.5 text-sm font-semibold text-gray-800 transition hover:border-gray-500"
+            >
+              Edit requirements
+            </Link>
           </div>
 
           <div className="mt-6 grid gap-4 md:grid-cols-3">
@@ -744,6 +756,16 @@ function FailedProjectView({
             </p>
           </div>
         </section>
+
+        {earlierRuns && (
+          <section className="mb-6 rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm">
+            <h2 className="px-2 pb-2 text-lg font-semibold text-gray-900">Results of earlier runs</h2>
+            <p className="px-2 pb-3 text-sm text-gray-500">
+              This run did not finish, but your earlier runs are still here.
+            </p>
+            {earlierRuns()}
+          </section>
+        )}
 
         <section className="mb-6 rounded-2xl border border-gray-200 bg-white shadow-sm">
           <div className="border-b border-gray-200 px-5 py-4">

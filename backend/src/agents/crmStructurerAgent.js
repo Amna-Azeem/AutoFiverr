@@ -586,6 +586,7 @@ export async function buildWordReport(
   {
     projectName = 'Lead Report',
     profile = {},
+    runs = [],
   } = {},
 ) {
   const children = [];
@@ -675,12 +676,45 @@ export async function buildWordReport(
    * ---------------------------------------------------------
    */
 
+  // When the report covers several runs, list them first.
+  if (Array.isArray(runs) && runs.length > 1) {
+    children.push(
+      new Paragraph({
+        spacing: { before: 200, after: 80 },
+        children: [new TextRun({ text: 'Runs included in this report', bold: true })],
+      }),
+    );
+    for (const r of runs) {
+      const when = r.date ? new Date(r.date).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' }) : '';
+      children.push(
+        new Paragraph({
+          bullet: { level: 0 },
+          children: [new TextRun(`Run ${r.runNumber}${when ? ` (${when})` : ''}: ${r.leadCount} lead(s)`)],
+        }),
+      );
+    }
+  }
+
   leads.forEach((lead, index) => {
     children.push(
       new Paragraph({
         children: [new PageBreak()],
       }),
     );
+
+    if (lead.runNumber && lead.runNumber !== leads[index - 1]?.runNumber) {
+      const when = lead.runDate
+        ? new Date(lead.runDate).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+        : '';
+      children.push(
+        new Paragraph({
+          spacing: { after: 160 },
+          children: [
+            new TextRun({ text: `RUN ${lead.runNumber}${when ? ` - ${when}` : ''}`, bold: true, size: 30, color: '2563EB' }),
+          ],
+        }),
+      );
+    }
 
     children.push(
       new Paragraph({

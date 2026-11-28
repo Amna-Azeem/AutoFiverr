@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
+import { notifyFailure } from "./serviceErrors.js";
 
 dotenv.config();
 
@@ -149,6 +150,7 @@ async function runGeminiWithRetry(inputOptions) {
     }
   }
 
+  notifyFailure("Gemini", lastError, { impact: "Email writing or checking may use simpler built-in text." });
   throw new Error(
     `Gemini failed after ${MAX_ATTEMPTS} attempt(s): ${
       lastError?.message || String(lastError)

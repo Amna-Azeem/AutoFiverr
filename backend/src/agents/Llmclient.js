@@ -11,6 +11,7 @@
  *   GEMINI_SPEC_MODEL  (default: GEMINI_MODEL or gemini-2.5-flash).
  */
 import { setTimeout as sleep } from 'node:timers/promises';
+import { notifyFailure } from './serviceErrors.js';
 
 let mockJsonHandler = null;
 
@@ -66,10 +67,14 @@ export async function callGeminiJson({
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured');
+    const err = new Error('GEMINI_API_KEY is not configured');
+    notifyFailure('Gemini', err, { impact: 'Built-in rules are used instead, so results may be weaker.' });
+    throw err;
   }
   if (Date.now() < blockedUntil) {
-    throw new Error(`Gemini quota block active for ${llmBlockedForSeconds()}s`);
+    const err = new Error(`Gemini quota block active for ${llmBlockedForSeconds()}s`);
+    notifyFailure('Gemini', err, { impact: 'Built-in rules are used meanwhile, so results may be weaker.' });
+    throw err;
   }
 
   const urlFor = (m) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
@@ -149,7 +154,9 @@ export async function callGeminiJson({
       clearTimeout(timer);
     }
   }
-  throw lastError || new Error('Gemini call failed');
+  const finalError = lastError || new Error('Gemini call failed');
+  notifyFailure('Gemini', finalError, { impact: 'Built-in rules are used for this step, so results may be weaker.' });
+  throw finalError;
 }
 
 export default {
