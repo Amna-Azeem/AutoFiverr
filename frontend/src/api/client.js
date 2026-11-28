@@ -1,5 +1,5 @@
-const BASE = "http://localhost:5000/api";
-//const BASE = "https://autofiverr-backend.onrender.com/api";
+//const BASE = "http://localhost:5000/api";
+const BASE = "https://autofiverr-backend.onrender.com/api";
 function authHeaders() {
   const token = localStorage.getItem("autofiverrToken");
 
